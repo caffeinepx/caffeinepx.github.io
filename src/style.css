@@ -1100,6 +1100,36 @@ a { color: inherit; }
   }
 }
 
+
+/* Live Calgary clock */
+.vy-clock {
+  margin: 8px 0 0;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  color: rgb(238 243 244 / 0.66);
+  text-wrap: balance;
+}
+.vy.is-light .vy-clock { color: rgb(20 23 29 / 0.7); }
+
+/* Petting the profile picture */
+.vy-pfp-ring.is-purring {
+  animation: vy-purr 1.8s ease-in-out both;
+}
+@keyframes vy-purr {
+  0%, 100% { transform: translate(0, 0) rotate(0) scale(1); }
+  10% { transform: translate(-2px, -1px) rotate(-3deg) scale(1.015); }
+  20% { transform: translate(2px, -1px) rotate(3deg) scale(1.02); }
+  30% { transform: translate(-2px, 0) rotate(-2.5deg) scale(1.02); }
+  40% { transform: translate(2px, -1px) rotate(2.5deg) scale(1.02); }
+  50% { transform: translate(-1.5px, 0) rotate(-2deg) scale(1.015); }
+  60% { transform: translate(1.5px, -1px) rotate(2deg) scale(1.015); }
+  70% { transform: translate(-1px, 0) rotate(-1.5deg) scale(1.01); }
+  80% { transform: translate(1px, 0) rotate(1.5deg) scale(1.005); }
+  90% { transform: translate(0, 0) rotate(-0.5deg) scale(1); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .vy *, .vy *::before, .vy *::after {
     animation: none !important;

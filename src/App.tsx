@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react'
 import { flushSync } from 'react-dom'
-import { AudioDeck } from './audio'
+import { AudioDeck, PurrSound } from './audio'
+import CalgaryClock from './CalgaryClock'
 import { extractAccentColor, getCachedAccentColor } from './color'
 import { DISCORD_CONFIG, FAVORITE_GAMES, HOBBIES, MUSIC_TRACKS, PROFILE, SOCIALS } from './data'
 import { useDiscordPresence, type DiscordStatus } from './discord'
@@ -47,6 +48,57 @@ const STATUS_LABELS: Record<DiscordStatus, string> = {
   offline: 'Offline',
 }
 
+let faviconTemplate: Promise<string> | null = null
+
+function updateFavicon(hex: string, light: string, dark: string, isCancelled: () => boolean = () => false) {
+  faviconTemplate ??= fetch(import.meta.env.BASE_URL + 'favicon.svg')
+    .then((response) => {
+      if (!response.ok) throw new Error('Favicon unavailable')
+      return response.text()
+    })
+    .catch((error: unknown) => {
+      faviconTemplate = null
+      throw error
+    })
+  return faviconTemplate.then((template) => {
+    if (isCancelled() || !/^#[0-9a-f]{6}$/i.test(hex)) return
+    const style =
+      '<style>#caffeine-cat{fill:' + hex + '}' +
+      '@media (prefers-color-scheme: light){#caffeine-cat{fill:' + light + '}}' +
+      '@media (prefers-color-scheme: dark){#caffeine-cat{fill:' + dark + '}}</style>'
+    const svg = template
+      .replace(/<style>[\s\S]*?<\/style>/, () => style)
+      .replace(/(<path\b[^>]*?\bfill=")[^"]*(")/, (_match, before: string, after: string) => before + hex + after)
+    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+    const href = 'data:image/svg+xml,' + encodeURIComponent(svg)
+    if (link && link.getAttribute('href') !== href) link.setAttribute('href', href)
+  })
+}
+
+type PetAxis = { origin: number; dir: number; extreme: number; times: number[] }
+const petAxis = (value: number): PetAxis => ({ origin: value, dir: 0, extreme: value, times: [] })
+
+// Count deliberate directional strokes; tiny pointer jitter doesn't count as a reversal.
+function trackPetAxis(axis: PetAxis, value: number, now: number): boolean {
+  const threshold = 10
+  axis.times = axis.times.filter((t) => now - t <= 1200)
+  if (axis.dir === 0) {
+    const delta = value - axis.origin
+    if (Math.abs(delta) >= threshold) {
+      axis.dir = Math.sign(delta)
+      axis.extreme = value
+      axis.times.push(now)
+    }
+  } else if ((value - axis.extreme) * axis.dir > 0) {
+    axis.extreme = value
+  } else if (Math.abs(value - axis.extreme) >= threshold) {
+    axis.dir *= -1
+    axis.extreme = value
+    axis.times.push(now)
+  }
+  return axis.times.length >= 3
+}
+
 export default function App() {
   const root = useRef<HTMLElement>(null)
   const disc = useRef<HTMLDivElement>(null)
@@ -69,6 +121,10 @@ export default function App() {
   const [time, setTime] = useState(0)
   const [duration, setDuration] = useState(() => MUSIC_TRACKS[track].length)
   const [scratching, setScratching] = useState(false)
+  const [purring, setPurring] = useState(false)
+  const purrState = useRef({ active: false, resume: false, timer: 0 })
+  const purrSound = useRef<PurrSound | null>(null)
+  const petGesture = useRef<{ x: PetAxis; y: PetAxis; leftAt: number } | null>(null)
 
   const presence = useDiscordPresence(DISCORD_CONFIG.userId, DISCORD_CONFIG.fallback)
   const [avatarError, setAvatarError] = useState(false)
@@ -120,6 +176,9 @@ export default function App() {
         root.current.style.setProperty('--accent', hex)
         root.current.style.setProperty('--accent-rgb', rgb)
       }
+      const light = getCachedAccentColor(cur.coverUrl, 'light')?.hex ?? hex
+      const dark = getCachedAccentColor(cur.coverUrl, 'dark')?.hex ?? hex
+      void updateFavicon(hex, light, dark, () => cancelled).catch(() => {})
     })
     return () => {
       cancelled = true
@@ -170,19 +229,25 @@ export default function App() {
   }
 
   const switchTrackByIndex = (nextIndex: number, autoplay: boolean) => {
+    purrState.current.resume = false
     const normalized = ((nextIndex % MUSIC_TRACKS.length) + MUSIC_TRACKS.length) % MUSIC_TRACKS.length
     const nextTrack = MUSIC_TRACKS[normalized]
     s.current.track = normalized
     setTrack(normalized)
     setTime(0)
     setDuration(nextTrack.length)
-    if (autoplay) setPhase('playing')
+    if (autoplay) {
+      s.current.phase = 'playing'
+      s.current.target = 1
+      setPhase('playing')
+    }
     const d = ensureDeck()
     d?.switchTrack(nextTrack, autoplay)
   }
 
   const enterSite = () => {
     if (entered) return
+    purrState.current.resume = false
     setEntered(true)
     setPhase('playing')
     const d = ensureDeck()
@@ -194,6 +259,11 @@ export default function App() {
   useEffect(() => {
     return () => {
       window.clearTimeout(waveTimerRef.current)
+      window.clearTimeout(purrState.current.timer)
+      purrState.current.active = false
+      purrState.current.resume = false
+      purrSound.current?.dispose()
+      purrSound.current = null
       deck.current?.dispose()
       deck.current = null
     }
@@ -350,25 +420,40 @@ export default function App() {
     return () => cancelAnimationFrame(raf)
   }, [])
 
-  const togglePlay = () => {
+  const playMusic = () => {
+    purrState.current.resume = false
     if (!entered) {
       enterSite()
       return
     }
     const d = ensureDeck()
-    if (phase === 'playing') {
-      setPhase('paused')
-      d?.pause()
-      return
-    }
+    if (s.current.phase === 'playing') return
+    if (s.current.drag) s.current.drag.wasPlaying = true
+    s.current.phase = 'playing'
+    s.current.target = 1
     setPhase('playing')
     if (d) {
-      if (!d.audio.currentSrc) {
+      if (!d.audio.getAttribute('src')) {
         void d.startTrack(MUSIC_TRACKS[s.current.track])
       } else {
         void d.play()
       }
     }
+  }
+
+  const pauseMusic = () => {
+    purrState.current.resume = false
+    if (!entered || s.current.phase === 'sleeve') return
+    if (s.current.drag) s.current.drag.wasPlaying = false
+    s.current.phase = 'paused'
+    s.current.target = 0
+    setPhase('paused')
+    deck.current?.pause()
+  }
+
+  const togglePlay = () => {
+    if (entered && s.current.phase === 'playing') pauseMusic()
+    else playMusic()
   }
 
   const prevTrack = () => {
@@ -427,11 +512,126 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
+  // Expose playback and track information to the browser and operating system.
+  const mediaControls = useRef({ playMusic, pauseMusic, prevTrack, nextTrack })
+  mediaControls.current = { playMusic, pauseMusic, prevTrack, nextTrack }
+
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !entered) return
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: cur.title,
+          artist: cur.artist,
+          album: PROFILE.deckModel,
+          artwork: [{ src: new URL(cur.coverUrl, window.location.href).href, type: 'image/jpeg' }],
+        })
+      }
+    } catch {
+      // Ignore unsupported metadata.
+    }
+  }, [entered, cur])
+
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !entered) return
+    const session = navigator.mediaSession
+    const d = deck.current
+
+    const syncPosition = () => {
+      if (!d || typeof session.setPositionState !== 'function') return
+      try {
+        const dur = d.duration()
+        if (!Number.isFinite(dur) || dur <= 0) {
+          session.setPositionState()
+          return
+        }
+        const pos = d.currentTime()
+        const rate = d.audio.playbackRate
+        session.setPositionState({
+          duration: dur,
+          playbackRate: Number.isFinite(rate) && rate !== 0 ? rate : 1,
+          position: Math.max(0, Math.min(dur, Number.isFinite(pos) ? pos : 0)),
+        })
+      } catch {
+        // Metadata may not be ready yet.
+      }
+    }
+
+    const handlers: Partial<Record<MediaSessionAction, MediaSessionActionHandler>> = {
+      play: () => mediaControls.current.playMusic(),
+      pause: () => mediaControls.current.pauseMusic(),
+      previoustrack: () => mediaControls.current.prevTrack(),
+      nexttrack: () => mediaControls.current.nextTrack(),
+      seekto: (details) => {
+        if (details.seekTime === undefined || !Number.isFinite(details.seekTime)) return
+        const result = deck.current?.seek(details.seekTime)
+        if (result !== null && result !== undefined) setTime(result)
+        syncPosition()
+      },
+    }
+    const actions = Object.keys(handlers) as MediaSessionAction[]
+    for (const action of actions) {
+      try {
+        session.setActionHandler(action, handlers[action] ?? null)
+      } catch {
+        // Some browsers don't support every media action.
+      }
+    }
+
+    const events = ['loadedmetadata', 'durationchange', 'play', 'playing', 'pause', 'seeked', 'timeupdate', 'ratechange', 'emptied']
+    for (const event of events) d?.audio.addEventListener(event, syncPosition)
+    syncPosition()
+
+    return () => {
+      for (const event of events) d?.audio.removeEventListener(event, syncPosition)
+      for (const action of actions) {
+        try {
+          session.setActionHandler(action, null)
+        } catch {
+          // Ignore unsupported actions during cleanup.
+        }
+      }
+      try {
+        session.metadata = null
+        session.playbackState = 'none'
+        session.setPositionState?.()
+      } catch {
+        // Ignore unsupported Media Session cleanup.
+      }
+    }
+  }, [entered])
+
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !entered) return
+    try {
+      navigator.mediaSession.playbackState = phase === 'sleeve' ? 'none' : phase
+    } catch {
+      // Media Session is optional in some browsers.
+    }
+    const d = deck.current
+    if (!d) return
+    try {
+      const dur = d.duration()
+      const pos = d.currentTime()
+      const rate = d.audio.playbackRate
+      if (Number.isFinite(dur) && dur > 0 && Number.isFinite(pos)) {
+        navigator.mediaSession.setPositionState?.({
+          duration: dur,
+          playbackRate: Number.isFinite(rate) && rate !== 0 ? rate : 1,
+          position: Math.max(0, Math.min(dur, Number.isFinite(pos) ? pos : 0)),
+        })
+      }
+    } catch {
+      // Ignore position updates while a new track is loading.
+    }
+  }, [entered, track, phase, time, duration])
+
   const handleVolumeChange = (nextVol: number) => {
     const v = Math.max(0, Math.min(1, nextVol))
     setVolume(v)
     if (v > 0) prevVolumeRef.current = v
     deck.current?.setVolume(v)
+    purrSound.current?.setVolume(v)
   }
 
   const toggleMute = () => {
@@ -512,9 +712,82 @@ export default function App() {
     s.current.drag = null
     setScratching(false)
     if (dr) {
-      deck.current?.endScrub(dr.scrubTime, dr.wasPlaying, dr.moved)
+      const holdForPurr = purrState.current.active && purrState.current.resume
+      deck.current?.endScrub(dr.scrubTime, holdForPurr ? false : dr.wasPlaying, dr.moved)
       setTime(dr.scrubTime)
     }
+  }
+
+  const startPurr = () => {
+    const pet = purrState.current
+    if (pet.active || s.current.drag) return
+    pet.active = true
+    pet.resume = s.current.phase === 'playing' && deck.current !== null
+    setPurring(true)
+
+    if (pet.resume && deck.current) {
+      s.current.phase = 'paused'
+      s.current.target = 0
+      setPhase('paused')
+      deck.current.pauseForPurr()
+    }
+
+    if (!purrSound.current) purrSound.current = new PurrSound(volume)
+    purrSound.current.setVolume(volume)
+    purrSound.current.play(deck.current)
+
+    pet.timer = window.setTimeout(() => {
+      pet.timer = 0
+      pet.active = false
+      petGesture.current = null
+      setPurring(false)
+      if (pet.resume) {
+        pet.resume = false
+        if (s.current.drag) {
+          // Let the current scrub gesture resume playback when the visitor releases it.
+          s.current.drag.wasPlaying = true
+        } else if (deck.current && s.current.phase === 'paused') {
+          s.current.phase = 'playing'
+          s.current.target = 1
+          setPhase('playing')
+          void deck.current.play()
+        }
+      }
+    }, 1800)
+  }
+
+  const resetPetPosition = (e: PointerEvent<HTMLDivElement>) => {
+    const now = performance.now()
+    const previous = petGesture.current
+    const next = { x: petAxis(e.clientX), y: petAxis(e.clientY), leftAt: 0 }
+    // Allow a quick back-and-forth stroke to cross the edge of the picture.
+    if (previous && previous.leftAt && now - previous.leftAt < 400) {
+      next.x.times = previous.x.times.filter((t) => now - t <= 1200)
+      next.y.times = previous.y.times.filter((t) => now - t <= 1200)
+      next.x.dir = previous.x.dir
+      next.y.dir = previous.y.dir
+    }
+    petGesture.current = next
+  }
+
+  const onPetMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (purrState.current.active || e.pointerType === 'touch') return
+    if (!petGesture.current || petGesture.current.leftAt) {
+      resetPetPosition(e)
+      return
+    }
+    const now = performance.now()
+    const gesture = petGesture.current
+    const x = trackPetAxis(gesture.x, e.clientX, now)
+    const y = trackPetAxis(gesture.y, e.clientY, now)
+    if (x || y) {
+      petGesture.current = null
+      startPurr()
+    }
+  }
+
+  const onPetLeave = () => {
+    if (petGesture.current) petGesture.current.leftAt = performance.now()
   }
 
   const VolumeIcon = volume === 0 ? VolumeMuteIcon : volume < 0.5 ? VolumeLowIcon : VolumeHighIcon
@@ -542,7 +815,14 @@ export default function App() {
       {/* Left 35%: Profile, Discord indicator/custom status/RPC, bio, socials, game & hobbies */}
       <section className="vy-left" aria-label="Profile, favorite game, and hobbies">
         <div className="vy-profile-card">
-          <div className="vy-pfp-ring">
+          <div
+            className={'vy-pfp-ring' + (purring ? ' is-purring' : '')}
+            onPointerEnter={(e) => {
+              if (!purrState.current.active && e.pointerType !== 'touch') resetPetPosition(e)
+            }}
+            onPointerMove={onPetMove}
+            onPointerLeave={onPetLeave}
+          >
             {(!liveAvatar || !avatarLoaded) && (
               <span className="vy-pfp-skeleton" aria-hidden="true" />
             )}
@@ -572,6 +852,7 @@ export default function App() {
           </div>
 
           <h1 className="vy-title">{displayName}</h1>
+          <CalgaryClock />
 
           {hasCustomStatus && (
             <div className="vy-status-row">

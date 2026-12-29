@@ -5,6 +5,8 @@
 // counter-clockwise vinyl scrubbing with subtle scratch noise and a tactile
 // bump sound when hitting the start or end of a track.
 
+import purrUrl from './assets/purr.mp3'
+
 export type MusicTrack = {
   id: string
   title: string
@@ -33,6 +35,8 @@ export class AudioDeck {
   private scratchFilter: BiquadFilterNode
   private bins: Uint8Array<ArrayBuffer>
   private fadeTimer = 0
+  private pendingSwitch: MusicTrack | null = null
+  private cancelPendingSeek: (() => void) | null = null
   private wantPlaying = false
   private scrubbing = false
   private lastSeekAt = 0
@@ -42,6 +46,7 @@ export class AudioDeck {
 
   constructor(initialVolume = 0.7) {
     const ctx = (this.ctx = new AudioContext())
+    void preloadPurr(ctx).catch(() => {})
     const audio = (this.audio = new Audio() as PitchableAudio)
     audio.crossOrigin = 'anonymous'
     audio.preload = 'auto'
@@ -96,6 +101,7 @@ export class AudioDeck {
   }
 
   private clearFadeTimer() {
+    this.pendingSwitch = null
     if (this.fadeTimer) {
       window.clearTimeout(this.fadeTimer)
       this.fadeTimer = 0
@@ -114,6 +120,7 @@ export class AudioDeck {
   /** Synchronously load & start a track inside a user gesture with a clean fade-in. */
   startTrack(track: MusicTrack): Promise<boolean> {
     this.clearFadeTimer()
+    this.cancelPendingSeek?.()
     this.scrubbing = false
     this.wantPlaying = true
     if (this.ctx.state === 'suspended') {
@@ -133,6 +140,7 @@ export class AudioDeck {
   /** Switch tracks with a smooth fade-out -> swap -> fade-in transition. */
   switchTrack(track: MusicTrack, autoplay: boolean) {
     this.clearFadeTimer()
+    this.cancelPendingSeek?.()
     this.scrubbing = false
     this.wantPlaying = autoplay
 
@@ -158,8 +166,10 @@ export class AudioDeck {
       this.rampMusicGain(0.0001, 0.16)
       this.fadeTimer = window.setTimeout(() => {
         this.fadeTimer = 0
+        this.pendingSwitch = null
         swapAndPlay()
       }, 170)
+      this.pendingSwitch = track
     } else {
       swapAndPlay()
     }
@@ -196,9 +206,64 @@ export class AudioDeck {
     }, 280)
   }
 
+  /** Pause for petting without losing a track change that is still fading out. */
+  pauseForPurr() {
+    this.flushPendingSwitch()
+    if (this.audio.paused) {
+      this.clearFadeTimer()
+      this.wantPlaying = false
+      this.scrubbing = false
+      return
+    }
+    this.pause()
+  }
+
+  /** Load a pending track without changing whether playback was requested. */
+  private flushPendingSwitch() {
+    const pending = this.pendingSwitch
+    if (!pending) return
+    const playing = this.wantPlaying
+    this.clearFadeTimer()
+    this.audio.pause()
+    this.switchTrack(pending, playing)
+  }
+
+  seek(seconds: number): number | null {
+    if (!Number.isFinite(seconds) || this.scrubbing) return null
+    this.flushPendingSwitch()
+    if (!this.audio.getAttribute('src')) return null
+    this.cancelPendingSeek?.()
+
+    const apply = () => {
+      const dur = this.duration()
+      if (dur <= 0) return null
+      try {
+        const clamped = Math.max(0, Math.min(dur, seconds))
+        this.audio.currentTime = clamped
+        return clamped
+      } catch {
+        return null
+      }
+    }
+    if (this.duration() > 0) return apply()
+
+    const onLoaded = () => {
+      cleanup()
+      apply()
+    }
+    const cleanup = () => {
+      this.audio.removeEventListener('loadedmetadata', onLoaded)
+      this.cancelPendingSeek = null
+    }
+    this.cancelPendingSeek = cleanup
+    this.audio.addEventListener('loadedmetadata', onLoaded)
+    return null
+  }
+
   /** Begin a vinyl scrub gesture: smoothly duck & pause audio to prevent seek stutter. */
   beginScrub() {
     this.clearFadeTimer()
+    this.cancelPendingSeek?.()
     this.scrubbing = true
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume()
@@ -315,6 +380,10 @@ export class AudioDeck {
     return Number.isFinite(this.audio.duration) && this.audio.duration > 0 ? this.audio.duration : 0
   }
 
+  connectPurr(node: AudioNode) {
+    node.connect(this.masterGain)
+  }
+
   /** Overall loudness of the low end, 0–1, for the halo. */
   level() {
     this.analyser.getByteFrequencyData(this.bins)
@@ -330,10 +399,149 @@ export class AudioDeck {
 
   dispose() {
     this.clearFadeTimer()
+    this.cancelPendingSeek?.()
     this.scrubbing = false
     this.wantPlaying = false
     this.audio.pause()
     this.audio.src = ''
     void this.ctx.close()
+  }
+}
+
+// Real recording: "Purring Cat - Bertie" by jim_mowatt (public domain).
+// https://commons.wikimedia.org/wiki/File:Purring_cat_bertie.ogg
+let purrBuffer: AudioBuffer | null = null
+let purrLoading: Promise<AudioBuffer> | null = null
+
+function preloadPurr(context?: BaseAudioContext): Promise<AudioBuffer> {
+  if (purrBuffer) return Promise.resolve(purrBuffer)
+  if (purrLoading) return purrLoading
+  purrLoading = (async () => {
+    const response = await fetch(purrUrl)
+    if (!response.ok) throw new Error(`Could not load purr recording (${response.status})`)
+    const data = await response.arrayBuffer()
+    const decoder = context && context.state !== 'closed'
+      ? context
+      : new OfflineAudioContext(1, 1, 44100)
+    try {
+      purrBuffer = await decoder.decodeAudioData(data.slice(0))
+    } catch (error) {
+      // The deck may have been disposed while the recording was downloading.
+      if (decoder instanceof OfflineAudioContext) throw error
+      purrBuffer = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(data)
+    }
+    return purrBuffer
+  })().catch((error: unknown) => {
+    purrLoading = null
+    throw error
+  })
+  return purrLoading
+}
+
+// Decode before the visitor pets the avatar, even if they haven't started the music.
+if (typeof window !== 'undefined') void preloadPurr().catch(() => {})
+
+/** Recorded purr, available before the turntable itself has been started. */
+export class PurrSound {
+  private ownCtx: AudioContext | null = null
+  private ownGain: GainNode | null = null
+  private source: AudioBufferSourceNode | null = null
+  private output: GainNode | null = null
+  private generation = 0
+  private volume: number
+
+  constructor(volume: number) {
+    this.volume = volume
+    void preloadPurr().catch(() => {})
+  }
+
+  play(deck: AudioDeck | null) {
+    this.stop()
+    const generation = this.generation
+    try {
+      let ctx: AudioContext
+      if (deck && deck.ctx.state !== 'closed') {
+        ctx = deck.ctx
+      } else {
+        if (!this.ownCtx || this.ownCtx.state === 'closed') {
+          this.ownCtx = new AudioContext()
+          this.ownGain = this.ownCtx.createGain()
+          this.ownGain.gain.value = this.volume
+          this.ownGain.connect(this.ownCtx.destination)
+        }
+        ctx = this.ownCtx
+      }
+
+      const requestedAt = performance.now()
+      const start = () => {
+        if (generation !== this.generation || ctx.state !== 'running' || !purrBuffer) return
+        const elapsed = (performance.now() - requestedAt) / 1000
+        // Don't let a blocked context start a late purr after the animation has ended.
+        if (elapsed > 0.35) return
+        try {
+          const source = ctx.createBufferSource()
+          source.buffer = purrBuffer
+          const output = ctx.createGain()
+          output.gain.value = 1.0
+          source.connect(output)
+          if (deck && deck.ctx === ctx) {
+            deck.connectPurr(output)
+          } else if (this.ownGain && this.ownCtx === ctx) {
+            output.connect(this.ownGain)
+          }
+          this.source = source
+          this.output = output
+          source.onended = () => {
+            source.disconnect()
+            output.disconnect()
+            if (this.source === source) {
+              this.source = null
+              this.output = null
+            }
+          }
+          source.start(ctx.currentTime, elapsed > 0.05 ? elapsed : 0)
+        } catch {
+          // Petting can still animate if audio output is unavailable.
+        }
+      }
+
+      if (ctx.state === 'running' && purrBuffer) {
+        start()
+      } else {
+        const ready = ctx.state === 'running' ? Promise.resolve() : ctx.resume()
+        void Promise.all([ready, preloadPurr(ctx)]).then(start).catch(() => {})
+      }
+    } catch {
+      // Browsers may block audio until the visitor has interacted with the page.
+    }
+  }
+
+  setVolume(volume: number) {
+    this.volume = Math.max(0, Math.min(1, volume))
+    if (this.ownCtx && this.ownGain && this.ownCtx.state !== 'closed') {
+      this.ownGain.gain.setTargetAtTime(this.volume, this.ownCtx.currentTime, 0.03)
+    }
+  }
+
+  stop() {
+    this.generation++
+    if (this.source) {
+      try {
+        this.source.stop()
+      } catch {
+        // Already stopped.
+      }
+      this.source.disconnect()
+      this.output?.disconnect()
+      this.source = null
+      this.output = null
+    }
+  }
+
+  dispose() {
+    this.stop()
+    if (this.ownCtx && this.ownCtx.state !== 'closed') void this.ownCtx.close().catch(() => {})
+    this.ownCtx = null
+    this.ownGain = null
   }
 }
