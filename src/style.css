@@ -1065,15 +1065,7 @@ a { color: inherit; }
 
 /* Phones and tablets */
 @media (max-width: 960px) {
-  ::view-transition-old(root),
-::view-transition-new(root) {
-  animation: none;
-  mix-blend-mode: normal;
-}
-::view-transition-old(root) { z-index: 1; }
-::view-transition-new(root) { z-index: 2; }
-
-.vy {
+  .vy {
     --w: min(64vw, 460px);
     display: flex;
     flex-direction: column;

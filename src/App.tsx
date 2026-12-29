@@ -381,6 +381,52 @@ export default function App() {
     switchTrackByIndex(track + 1, true)
   }
 
+  // Keyboard shortcuts: Space = play/pause (or enter the site), arrows = previous/next track.
+  // Kept in a ref so the single window listener always calls the latest handlers/state.
+  const shortcutRef = useRef({ togglePlay, prevTrack, nextTrack })
+  shortcutRef.current = { togglePlay, prevTrack, nextTrack }
+
+  useEffect(() => {
+    const isEditable = (el: Element | null) => {
+      if (!(el instanceof HTMLElement)) return false
+      if (el.isContentEditable) return true
+      const tag = el.tagName
+      if (tag === 'TEXTAREA' || tag === 'SELECT') return true
+      // Range sliders aren't text fields, but every other <input> type is treated as editable.
+      if (tag === 'INPUT') return (el as HTMLInputElement).type !== 'range'
+      return false
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return
+      const target = e.target instanceof Element ? e.target : null
+
+      if (e.code === 'Space' || e.key === ' ') {
+        // Leave Space alone inside text fields so it can type a space.
+        if (isEditable(target)) return
+        // Stop the page from scrolling, and stop a focused <button>/<a> from being
+        // activated by Space (e.g. the theme toggle or a deck button), so Space only
+        // ever toggles playback.
+        e.preventDefault()
+        if (e.repeat || e.altKey || e.ctrlKey || e.metaKey) return
+        shortcutRef.current.togglePlay()
+        return
+      }
+
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+        // Let the volume slider (and any text field) keep its own arrow-key behavior.
+        if (target instanceof HTMLInputElement || isEditable(target)) return
+        e.preventDefault()
+        if (e.key === 'ArrowLeft') shortcutRef.current.prevTrack()
+        else shortcutRef.current.nextTrack()
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
   const handleVolumeChange = (nextVol: number) => {
     const v = Math.max(0, Math.min(1, nextVol))
     setVolume(v)
