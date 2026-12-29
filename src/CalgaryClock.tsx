@@ -20,7 +20,7 @@ const partsFormat = new Intl.DateTimeFormat('en-US', {
   hourCycle: 'h23',
 })
 
-function getClock(date: Date) {
+function getClockParts(date: Date) {
   const parts: Record<string, number> = {}
   for (const part of partsFormat.formatToParts(date)) {
     if (part.type !== 'literal') parts[part.type] = Number(part.value)
@@ -34,12 +34,14 @@ function getClock(date: Date) {
   const diff = calgaryOffset - visitorOffset
   const clock = clockFormat.format(date).replace(/\s+/g, ' ').toLowerCase()
 
-  if (diff === 0) return `it's ${clock} for me · same time as chu :3`
+  if (diff === 0) {
+    return { clock, amount: null as string | null, suffix: 'same time as chu :3' }
+  }
 
   const abs = Math.abs(diff)
   const hours = String(Number((abs / 60).toFixed(2)))
   const amount = abs % 15 === 0 ? `${hours}h` : `${Math.floor(abs / 60)}h ${abs % 60}m`
-  return `it's ${clock} for me · ${amount} ${diff > 0 ? 'ahead of chu' : 'behind chu'} :3`
+  return { clock, amount, suffix: `${diff > 0 ? 'ahead of chu' : 'behind chu'} :3` }
 }
 
 export default function CalgaryClock() {
@@ -59,10 +61,26 @@ export default function CalgaryClock() {
 
   const visitorTime = now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).toLowerCase()
   const visitorZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const { clock, amount, suffix } = getClockParts(now)
 
   return (
     <p className="vy-clock" title={`Calgary time · it's ${visitorTime} for chu${visitorZone ? ` (${visitorZone})` : ''}`}>
-      <time dateTime={now.toISOString()}>{getClock(now)}</time>
+      <time dateTime={now.toISOString()}>
+        {"it's "}
+        <span className="vy-clock-accent">{clock}</span>
+        {' for me '}
+        <span className="vy-clock-dot" aria-hidden="true">·</span>
+        {' '}
+        {amount ? (
+          <>
+            <span className="vy-clock-accent">{amount}</span>
+            {' '}
+            {suffix}
+          </>
+        ) : (
+          suffix
+        )}
+      </time>
     </p>
   )
 }

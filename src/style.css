@@ -609,13 +609,17 @@ a { color: inherit; }
   width: calc(var(--w) * 0.013);
   height: calc(var(--w) * 0.013);
   border-radius: 50%;
-  background: #442;
-  transition: background-color 0.3s, box-shadow 0.3s;
-}
-.vy.is-light .vy-led { background: #a8adb5; }
-.vy.is-playing .vy-led {
   background: #ff4d3a;
   box-shadow: 0 0 10px #ff4d3a;
+  transition: background-color 0.3s, box-shadow 0.3s;
+}
+.vy.is-playing .vy-led {
+  background: #442;
+  box-shadow: none;
+}
+.vy.is-light.is-playing .vy-led {
+  background: #a8adb5;
+  box-shadow: none;
 }
 
 .vy-platter {
@@ -1112,6 +1116,12 @@ a { color: inherit; }
   text-wrap: balance;
 }
 .vy.is-light .vy-clock { color: rgb(20 23 29 / 0.7); }
+.vy-clock-accent,
+.vy-clock-dot {
+  color: var(--accent);
+  font-weight: 600;
+  transition: color 0.45s var(--ease);
+}
 
 /* Petting the profile picture */
 .vy-pfp-ring.is-purring {
